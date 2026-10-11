@@ -1,84 +1,120 @@
-from playwright.sync_api import sync_playwright
-import pandas as pd
+import os
 import time
 
+import requests
+
+from scraper.models import Job
+
+
 class JobScraper:
-    def __init__(self, job_title, location, max_jobs=10):
+    """Fetches job postings from public job-board APIs (Greenhouse, Lever).
+
+    This previously scraped LinkedIn directly with Playwright, which violates
+    LinkedIn's Terms of Service and relied on brittle, unauthenticated browser
+    automation. Greenhouse and Lever instead expose public, documented JSON
+    APIs for any company using their hosted job boards, so no scraping or
+    authentication is required.
+    """
+
+    GREENHOUSE_URL = "https://boards-api.greenhouse.io/v1/boards/{company}/jobs?content=true"
+    LEVER_URL = "https://api.lever.co/v0/postings/{company}?mode=json"
+
+    def __init__(
+        self,
+        companies: list[str],
+        job_title: str | None = None,
+        location: str | None = None,
+        max_jobs: int = 50,
+        request_timeout: int = 10,
+    ):
+        self.companies = companies
         self.job_title = job_title
         self.location = location
         self.max_jobs = max_jobs
-        self.jobs = []
+        self.request_timeout = request_timeout
+        self.jobs: list[Job] = []
 
-    def scrape_jobs(self):
-        """Scrapes job postings from LinkedIn with improved efficiency."""
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
+    def scrape_jobs(self) -> None:
+        """Fetches postings for every configured company from Greenhouse and Lever.
 
-            # LinkedIn Jobs Search URL
-            search_url = f"https://www.linkedin.com/jobs/search/?keywords={self.job_title}&location={self.location}"
-            page.goto(search_url, timeout=60000)
-            time.sleep(5)
+        `max_jobs` caps how many postings are pulled per company, per source —
+        not the total across all companies — so that filtering downstream
+        (e.g. by title) still has a representative sample from every company
+        instead of being starved by whichever company happens to list first
+        and have the most postings.
+        """
+        for company in self.companies:
+            self.jobs.extend(self._fetch_greenhouse(company))
+            self.jobs.extend(self._fetch_lever(company))
+            time.sleep(0.2)  # light self-throttling between companies
 
-            # Scroll to load more job listings
-            self.scroll_to_load_jobs(page)
-
-            job_listings = page.locator(".jobs-search-results__list-item").all()
-
-            # Scrape the specified number of jobs
-            for job in job_listings[:self.max_jobs]:
-                self.extract_job_details(job, page)
-
-            browser.close()
-
-    def scroll_to_load_jobs(self, page, scroll_count=5):
-        """Scrolls the page to load more job listings."""
-        for _ in range(scroll_count):
-            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            time.sleep(2)  # Allow more jobs to load
-
-    def extract_job_details(self, job, page):
-        """Extracts detailed information from a single job posting."""
-        job.click()
-        time.sleep(3)  # Allow job details to load
-
+    def _fetch_greenhouse(self, company: str) -> list[Job]:
+        url = self.GREENHOUSE_URL.format(company=company)
         try:
-            job_title = page.locator(".t-24").text_content().strip()
-            company = page.locator(".job-search-card__company-name").text_content().strip()
-            location = page.locator(".jobs-unified-top-card__bullet").nth(0).text_content().strip()
-            posted_date = page.locator(".posted-time-ago__text").text_content().strip()
-            job_desc = page.locator(".jobs-description__content").text_content().strip()
+            response = requests.get(url, timeout=self.request_timeout)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            print(f"[greenhouse] Could not fetch jobs for '{company}': {e}")
+            return []
 
-            # Extract experience details (if available)
-            experience = self.extract_experience(page)
+        postings = response.json().get("jobs", [])[: self.max_jobs]
+        return [self._normalize_greenhouse(company, job) for job in postings]
 
-            self.jobs.append({
-                "Job Title": job_title,
-                "Company": company,
-                "Location": location,
-                "Posted Date": posted_date,
-                "Experience": experience,
-                "Job Description": job_desc
-            })
-
-        except Exception as e:
-            print(f"Error extracting job: {e}")
-
-    def extract_experience(self, page):
-        """Extracts experience requirements, if available."""
+    def _fetch_lever(self, company: str) -> list[Job]:
+        url = self.LEVER_URL.format(company=company)
         try:
-            experience = page.locator('.job-criteria__list li:nth-child(1)').text_content().strip()
-        except:
-            experience = "Not listed"
-        return experience
+            response = requests.get(url, timeout=self.request_timeout)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            print(f"[lever] Could not fetch jobs for '{company}': {e}")
+            return []
 
-    def save_to_csv(self, filename="data/linkedin_jobs.csv"):
-        """Saves job postings to a CSV file."""
-        df = pd.DataFrame(self.jobs)
+        postings = response.json()
+        if not isinstance(postings, list):
+            return []
+        return [self._normalize_lever(company, job) for job in postings[: self.max_jobs]]
+
+    @staticmethod
+    def _normalize_greenhouse(company: str, job: dict) -> Job:
+        location = (job.get("location") or {}).get("name") or "Not listed"
+        return Job(
+            title=job.get("title", "Not listed"),
+            company=company,
+            location=location,
+            posted_date=job.get("updated_at", "Not listed"),
+            experience="Not listed",
+            description=job.get("content", ""),
+            source="greenhouse",
+            url=job.get("absolute_url", ""),
+        )
+
+    @staticmethod
+    def _normalize_lever(company: str, job: dict) -> Job:
+        categories = job.get("categories") or {}
+        return Job(
+            title=job.get("text", "Not listed"),
+            company=company,
+            location=categories.get("location") or "Not listed",
+            posted_date=str(job.get("createdAt", "Not listed")),
+            experience=categories.get("commitment") or "Not listed",
+            description=job.get("descriptionPlain", job.get("description", "")),
+            source="lever",
+            url=job.get("hostedUrl", ""),
+        )
+
+    def save_to_csv(self, filename: str = "data/jobs.csv") -> None:
+        import pandas as pd
+
+        directory = os.path.dirname(filename)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+
+        df = pd.DataFrame([job.model_dump(by_alias=True) for job in self.jobs])
         df.to_csv(filename, index=False)
         print(f"Saved {len(self.jobs)} jobs to {filename}")
 
+
 if __name__ == "__main__":
-    scraper = JobScraper(job_title="Software Engineer", location="United States", max_jobs=10)
+    scraper = JobScraper(companies=["stripe", "airbnb"], job_title="Software Engineer")
     scraper.scrape_jobs()
     scraper.save_to_csv()

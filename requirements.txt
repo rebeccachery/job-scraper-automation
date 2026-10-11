@@ -1,8 +1,6 @@
-beautifulsoup4
 requests
 pandas
 twilio
-selenium
-playwright
-google-auth
-google-api-python-client
+pydantic>=2
+pydantic-settings>=2
+python-dotenv
